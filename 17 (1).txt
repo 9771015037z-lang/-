@@ -1,0 +1,1308 @@
+#include <GxEPD2_BW.h>
+#include <Fonts/FreeSansBold9pt7b.h>
+#include <Fonts/FreeSansBold18pt7b.h>
+#include <WiFi.h>
+#include <ESPmDNS.h>
+#include <ArduinoOTA.h>
+#include <TinyGPS++.h>
+#include <Preferences.h>
+#include <SPI.h>
+#include <RadioLib.h>
+#include <OneButton.h>
+
+// Инициализация дисплея SPI
+GxEPD2_BW<GxEPD2_154_D67, GxEPD2_154_D67::HEIGHT> display(GxEPD2_154_D67(5, 22, 21, 19));
+
+// Пины для SX1262 HSPI
+#define LORA_CS   15
+#define LORA_RST  2
+#define LORA_BUSY 4
+#define LORA_DIO1 16
+#define LORA_SCK  14
+#define LORA_MISO 12
+#define LORA_MOSI 13
+
+// Пин кнопки BOOT
+#define BOOT_BUTTON 0
+
+// Пин для измерения напряжения батареи ESP32
+#define BATTERY_PIN 35
+
+// Пин для датчика Холла (курок)
+#define HALL_SENSOR_PIN 34
+
+// Использование HSPI для SX1262
+SPIClass hspi(HSPI);
+SX1262 radio = new Module(LORA_CS, LORA_DIO1, LORA_RST, LORA_BUSY, hspi);
+
+// Параметры модуляции
+float frequency = 315.0;
+float bitRate = 125.0;
+uint8_t spreadingFactor = 9;
+uint8_t bandwidth = 7;
+uint8_t codingRate = 0x12;
+int8_t outputPower = 10;
+uint16_t preambleLength = 8;
+
+// Структура для данных управления
+struct ControlData {
+  float throttle;
+  unsigned long sendTime; // Время отправки для вычисления пинга
+};
+
+// Структура для данных состояния VESC
+struct VescData {
+  float inpVoltage;
+  float avgInputCurrent;
+  float totalAmpHoursUsed;
+  unsigned long receiveTime; // Время получения для вычисления пинга
+};
+
+// Настройки датчика Холла
+int HALL_MIN = 1000;    // Минимальное значение датчика (будет калиброваться)
+int HALL_MAX = 3000;    // Максимальное значение датчика (будет калиброваться)
+const float DEADZONE = 0.1;   // Мертвая зона (10%)
+
+// Настройки GPS
+static const int RXPin = 13, TXPin = 12;
+static const uint32_t GPSBaud = 38400;
+TinyGPSPlus gps;
+float gpsSpeed = 0.0;
+int satellites = 0;
+unsigned long lastGPSUpdate = 0;
+const unsigned long GPS_TIMEOUT = 10000; // 10 секунд таймаут для GPS
+
+// Настройки Wi-Fi
+const char* ssid = "Domik_11_2.4Ghz";
+const char* password = "Veremeenko4404";
+
+// Переменные для статуса LoRa
+bool loraConnected = false;
+int loraRssi = 0;
+unsigned long lastLoraCheck = 0;
+const unsigned long LORA_CHECK_INTERVAL = 5000;
+unsigned long loraPacketsSent = 0;
+unsigned long loraPacketsReceived = 0;
+unsigned long loraLastPacketTime = 0;
+unsigned long pingTime = 0; // Время пинга между устройствами
+
+// Для хранения калибровочных значений
+Preferences preferences;
+
+// Состояния приложения
+enum AppState {
+  STATE_SPLASH,
+  STATE_VESC,
+  STATE_OTA,
+  STATE_HALL_CALIB,
+  STATE_LORA_DIAG
+};
+
+AppState currentState = STATE_SPLASH;
+unsigned long lastVescUpdate = 0;
+const unsigned long VESC_UPDATE_INTERVAL = 1000;
+
+// Переменные для отслеживания потребление энергии
+const float BATTERY_CAPACITY = 30.0;
+float totalAmpHoursUsed = 0.0;
+unsigned long lastUpdateTime = 0;
+float remainingBatteryPercentage = 100.0;
+int remainingTimeMinutes = 0;
+
+// Переменные для отслеживания сеанса и расстояния
+unsigned long sessionStartTime = 0;
+float totalDistance = 0.0;
+double lastLat = 0.0;
+double lastLon = 0.0;
+bool firstFix = false;
+
+// Переменные для OTA обновления
+unsigned long otaStartTime = 0;
+unsigned long otaTotalSize = 0;
+unsigned long otaLastProgress = 0;
+unsigned long otaLastTime = 0;
+
+// Переменные для батареи ESP32
+float esp32BatteryVoltage = 0.0;
+int esp32BatteryPercentage = 0;
+int esp32BatteryTimeLeft = 0;
+
+// Переменные для датчика Холла
+int hallValue = 0;
+int lastHallValue = 0;
+float throttle = 0.0;
+
+// Переменные для калибровки датчика Холла
+bool isCalibrating = false;
+int calibrationStep = 0;
+int calibratedHallMin = 1000;
+int calibratedHallMax = 3000;
+#define HALL_CALIBRATION_MIN 0
+#define HALL_CALIBRATION_MAX 1
+
+// Объект для обработки кнопки
+OneButton button(BOOT_BUTTON, true, true);
+
+// Прототипы функций
+void showSplashScreen();
+void updateVescData();
+void calculateAmpHours();
+void calculateRemainingTime();
+void displayVescInfo();
+void displayError(const char* errorMessage);
+void setupWiFi();
+void setupOTA();
+void activateOTA();
+void displayOTAProgress(const char* message, int percent);
+void displayOTAProgressWithTime(const char* message, int percent, unsigned long remainingTime);
+String formatSessionTime(unsigned long milliseconds);
+String formatRemainingTime(unsigned long seconds);
+void readESP32Battery();
+void drawBatteryIcon(int x, int y, int percentage, int timeLeft);
+void readHallSensor();
+void updateThrottle();
+void displayHallCalibration();
+void handleHallCalibration();
+void saveCalibrationToEEPROM();
+void loadCalibrationFromEEPROM();
+void checkLoraConnection();
+void receiveVescData();
+void displayLoraDiagnostics();
+void printLoraStatus();
+bool initializeSX1262();
+
+// Обработчики кнопки
+void handleSingleClick();
+void handleDoubleClick();
+void handleMultiClick();
+void handleLongPress();
+
+void setup() {
+  Serial.begin(115200);
+  Serial.println("=== Инициализация системы eFoil ===");
+
+  // Инициализация GPS
+  Serial1.begin(GPSBaud, SERIAL_8N1, RXPin, TXPin);
+  Serial.println("GPS инициализирован");
+
+  // Настройка пина для измерения напряжения батареи
+  pinMode(BATTERY_PIN, INPUT);
+  Serial.println("Пин батареи настроен");
+
+  // Настройка пина для датчика Холла
+  pinMode(HALL_SENSOR_PIN, INPUT);
+  Serial.println("Датчик Холла настроен");
+
+  // Инициализация дисплея
+  display.init();
+  display.setRotation(1);
+  Serial.println("Дисплей инициализирован");
+
+  // Настройка пинов SX1262
+  pinMode(LORA_CS, OUTPUT);
+  pinMode(LORA_RST, OUTPUT);
+  pinMode(LORA_BUSY, INPUT);
+  pinMode(LORA_DIO1, INPUT);
+  
+  digitalWrite(LORA_CS, HIGH);
+  
+  // Инициализация SX1262
+  if (!initializeSX1262()) {
+    Serial.println("Ошибка инициализации SX1262! Система остановлена.");
+    while (true);
+  }
+
+  // Настройка обработчиков кнопки
+  button.attachClick(handleSingleClick);
+  button.attachDoubleClick(handleDoubleClick);
+  button.attachMultiClick(handleMultiClick);
+  button.attachLongPressStart(handleLongPress);
+  
+  // Установка времени для распознавания многократных нажатий
+  button.setMultiClickMs(500);
+  
+  Serial.println("Кнопка настроена");
+
+  // Загрузка калибровочных значений
+  loadCalibrationFromEEPROM();
+
+  // Подключение к Wi-Fi и настройка OTA
+  setupWiFi();
+  setupOTA();
+
+  // Чтение уровня заряда батареи ESP32
+  readESP32Battery();
+
+  // Отображение начального экрана
+  showSplashScreen();
+
+  Serial.println("Система инициализирована. Ожидание нажатия BOOT...");
+}
+
+bool initializeSX1262() {
+  Serial.println("=== Инициализация SX1262 ===");
+  
+  // Тест питания - сброс модуля
+  Serial.println("1. Сброс модуля...");
+  digitalWrite(LORA_RST, LOW);
+  delay(10);
+  digitalWrite(LORA_RST, HIGH);
+  delay(100);
+  
+  // Проверка состояния BUSY
+  Serial.print("2. Состояние BUSY: ");
+  int busyState = digitalRead(LORA_BUSY);
+  Serial.println(busyState);
+  
+  // Проверка работы SPI
+  Serial.println("3. Тестирование SPI...");
+  hspi.begin(LORA_SCK, LORA_MISO, LORA_MOSI, LORA_CS);
+  hspi.setFrequency(1000000); // Низкая частота для надежности
+  
+  // Простая проверка связи через SPI
+  digitalWrite(LORA_CS, LOW);
+  hspi.transfer(0xC0); // Команда GetStatus
+  uint8_t status = hspi.transfer(0x00);
+  digitalWrite(LORA_CS, HIGH);
+  
+  Serial.print("   Статус SPI: 0x");
+  Serial.println(status, HEX);
+  
+  // Попытка инициализации модуля с новыми параметрами
+  Serial.println("4. Инициализация модуля...");
+  int state = radio.begin(frequency, bitRate, spreadingFactor, bandwidth, codingRate, outputPower, preambleLength);
+  
+  if (state == RADIOLIB_ERR_NONE) {
+    Serial.println("УСПЕХ: SX1262 инициализирован!");
+    
+    // Дополнительная информация о модуле
+    Serial.println("5. Информация о модуле:");
+    Serial.print("   Частота: ");
+    Serial.print(frequency);
+    Serial.println(" МГц");
+    Serial.print("   Скорость передачи: ");
+    Serial.print(bitRate);
+    Serial.println(" кбит/с");
+    Serial.print("   Коэффициент расширения: ");
+    Serial.println(spreadingFactor);
+    Serial.print("   Полоса пропускания: ");
+    Serial.print(bandwidth);
+    Serial.println(" кГц");
+    Serial.print("   Кодирование: 0x");
+    Serial.println(codingRate, HEX);
+    Serial.print("   Мощность: ");
+    Serial.print(outputPower);
+    Serial.println(" дБм");
+    Serial.print("   Длина преамбулы: ");
+    Serial.println(preambleLength);
+    
+    loraConnected = true;
+    loraRssi = radio.getRSSI();
+    Serial.print("[SX1262] Текущий RSSI: ");
+    Serial.print(loraRssi);
+    Serial.println(" dBm");
+    
+    return true;
+  } else {
+    Serial.print("ОШИБКА: Код ");
+    Serial.println(state);
+    
+    // Расшифровка ошибки
+    if (state == RADIOLIB_ERR_CHIP_NOT_FOUND) {
+      Serial.println("   - Модуль не отвечает");
+      Serial.println("   - Проверьте питание и подключение");
+    } else if (state == RADIOLIB_ERR_SPI_CMD_TIMEOUT) {
+      Serial.println("   - Таймаут SPI команды");
+      Serial.println("   - Проверьте соединение SPI");
+    }
+    
+    // Дополнительная диагностика
+    Serial.println("6. Диагностика пинов:");
+    Serial.print("   CS (GPIO15): ");
+    Serial.println(digitalRead(LORA_CS));
+    Serial.print("   RST (GPIO2): ");
+    Serial.println(digitalRead(LORA_RST));
+    Serial.print("   BUSY (GPIO4): ");
+    Serial.println(digitalRead(LORA_BUSY));
+    Serial.print("   DIO1 (GPIO16): ");
+    Serial.println(digitalRead(LORA_DIO1));
+    
+    return false;
+  }
+}
+
+void loop() {
+  // Обработка OTA обновлений
+  if (currentState == STATE_OTA) {
+    ArduinoOTA.handle();
+    return;
+  }
+
+  // Обработка кнопки
+  button.tick();
+
+  // Проверка соединения LoRa
+  checkLoraConnection();
+
+  // Обработка GPS данных
+  while (Serial1.available() > 0) {
+    if (gps.encode(Serial1.read())) {
+      lastGPSUpdate = millis();
+      
+      if (gps.location.isUpdated()) {
+        double newLat = gps.location.lat();
+        double newLon = gps.location.lng();
+        
+        if (!firstFix) {
+          // Вычисляем расстояние между последней и новой точкой
+          double distance = TinyGPSPlus::distanceBetween(lastLat, lastLon, newLat, newLon);
+          totalDistance += distance / 1000.0; // преобразуем в километры
+        } else {
+          firstFix = false;
+        }
+        
+        lastLat = newLat;
+        lastLon = newLon;
+      }
+      
+      if (gps.speed.isUpdated()) {
+        gpsSpeed = gps.speed.kmph();
+      }
+      if (gps.satellites.isUpdated()) {
+        satellites = gps.satellites.value();
+      }
+    }
+  }
+
+  // Сброс данных GPS при отсутствии обновлений
+  if (millis() - lastGPSUpdate > GPS_TIMEOUT) {
+    gpsSpeed = 0.0;
+    satellites = 0;
+    Serial.println("GPS signal lost - resetting values");
+    lastGPSUpdate = millis();
+  }
+
+  // Чтение датчика Холла
+  readHallSensor();
+  
+  // В режиме диагностики не управляем двигателем
+  if (currentState != STATE_HALL_CALIB && currentState != STATE_LORA_DIAG) {
+    updateThrottle();
+  }
+
+  // Прием данных от VESC
+  receiveVescData();
+
+  // В зависимости от состояния приложения
+  if (currentState == STATE_VESC) {
+    if (millis() - lastVescUpdate >= VESC_UPDATE_INTERVAL) {
+      lastVescUpdate = millis();
+      updateVescData();
+    }
+  } 
+  else if (currentState == STATE_HALL_CALIB) {
+    // Обработка калибровки датчика Холла
+    handleHallCalibration();
+    displayHallCalibration();
+  }
+  else if (currentState == STATE_LORA_DIAG) {
+    // Обновляем диагностику LoRa
+    displayLoraDiagnostics();
+  }
+
+  // Периодический вывод статуса SX1262
+  static unsigned long lastStatusPrint = 0;
+  if (millis() - lastStatusPrint > 10000) { // Каждые 10 секунд
+    lastStatusPrint = millis();
+    printLoraStatus();
+  }
+
+  delay(10);
+}
+
+// Обработчики кнопки
+void handleSingleClick() {
+  Serial.println("Одиночное нажатие");
+  
+  switch (currentState) {
+    case STATE_SPLASH:
+      // Одно нажатие - переход в режим VESC
+      currentState = STATE_VESC;
+      sessionStartTime = millis();
+      totalDistance = 0.0;
+      firstFix = true;
+      Serial.println("Переход в режим VESC");
+      lastUpdateTime = millis();
+      break;
+      
+    case STATE_VESC:
+      // Одно нажатие - возврат в заставку
+      currentState = STATE_SPLASH;
+      Serial.println("Возврат в заставку");
+      break;
+
+    case STATE_HALL_CALIB:
+      // Одно нажатие - возврат в заставку
+      currentState = STATE_SPLASH;
+      isCalibrating = false;
+      Serial.println("Возврат в заставку");
+      break;
+
+    case STATE_LORA_DIAG:
+      // Одно нажатие - возврат в заставку
+      currentState = STATE_SPLASH;
+      Serial.println("Возврат в заставку");
+      break;
+  }
+}
+
+void handleDoubleClick() {
+  Serial.println("Двойное нажатие");
+  
+  switch (currentState) {
+    case STATE_SPLASH:
+      // Двойное нажатие - переход в калибровку датчика Холла
+      currentState = STATE_HALL_CALIB;
+      isCalibrating = true;
+      calibrationStep = HALL_CALIBRATION_MIN;
+      Serial.println("Переход в режим калибровки датчика Холла");
+      break;
+      
+    case STATE_VESC:
+      // Двойное нажатие - переход в калибровку датчика Холла
+      currentState = STATE_HALL_CALIB;
+      isCalibrating = true;
+      calibrationStep = HALL_CALIBRATION_MIN;
+      Serial.println("Переход в режим калибровки датчика Холла");
+      break;
+
+    case STATE_HALL_CALIB:
+      // Двойное нажатие - переход в режим VESC
+      currentState = STATE_VESC;
+      isCalibrating = false;
+      Serial.println("Переход в режим VESC");
+      break;
+
+    case STATE_LORA_DIAG:
+      // Двойное нажатие - переход в режим VESC
+      currentState = STATE_VESC;
+      Serial.println("Переход в режим VESC");
+      break;
+  }
+}
+
+void handleMultiClick() {
+  int clickCount = button.getNumberClicks();
+  Serial.print("Многократное нажатие: ");
+  Serial.print(clickCount);
+  Serial.println(" кликов");
+  
+  if (clickCount == 3) {
+    // Тройное нажатие
+    switch (currentState) {
+      case STATE_SPLASH:
+        // Тройное нажатие - переход в диагностику LoRa
+        currentState = STATE_LORA_DIAG;
+        Serial.println("Переход в режим диагностики LoRa");
+        break;
+        
+      case STATE_VESC:
+        // Тройное нажатие - переход в диагностику LoRa
+        currentState = STATE_LORA_DIAG;
+        Serial.println("Переход в режим диагностики LoRa");
+        break;
+
+      case STATE_HALL_CALIB:
+        // Тройное нажатие - переход в диагностику LoRa
+        currentState = STATE_LORA_DIAG;
+        isCalibrating = false;
+        Serial.println("Переход в режим диагностики LoRa");
+        break;
+
+      case STATE_LORA_DIAG:
+        // Тройное нажатие - переход в калибровку датчика Холла
+        currentState = STATE_HALL_CALIB;
+        isCalibrating = true;
+        calibrationStep = HALL_CALIBRATION_MIN;
+        Serial.println("Переход в режим калибровки датчика Холла");
+        break;
+    }
+  }
+}
+
+void handleLongPress() {
+  Serial.println("Длительное нажатие - активация OTA");
+  activateOTA();
+}
+
+void printLoraStatus() {
+  Serial.println("=== Статус SX1262 ===");
+  Serial.print("Подключено: ");
+  Serial.println(loraConnected ? "Да" : "Нет");
+  Serial.print("RSSI: ");
+  Serial.print(loraRssi);
+  Serial.println(" dBm");
+  Serial.print("Отправлено пакетов: ");
+  Serial.println(loraPacketsSent);
+  Serial.print("Получено пакетов: ");
+  Serial.println(loraPacketsReceived);
+  Serial.print("Последний пакет: ");
+  if (loraLastPacketTime > 0) {
+    unsigned long secondsAgo = (millis() - loraLastPacketTime) / 1000;
+    Serial.print(secondsAgo);
+    Serial.println(" сек. назад");
+  } else {
+    Serial.println("никогда");
+  }
+  Serial.print("Пинг: ");
+  Serial.print(pingTime);
+  Serial.println(" мс");
+  Serial.print("Частота: ");
+  Serial.print(frequency);
+  Serial.print(" МГц, Скорость: ");
+  Serial.print(bitRate);
+  Serial.print(" кбит/с, SF: ");
+  Serial.print(spreadingFactor);
+  Serial.print(", BW: ");
+  Serial.print(bandwidth);
+  Serial.print(" кГц, CR: 0x");
+  Serial.println(codingRate, HEX);
+  Serial.println("=====================");
+}
+
+void checkLoraConnection() {
+  if (millis() - lastLoraCheck >= LORA_CHECK_INTERVAL) {
+    lastLoraCheck = millis();
+    
+    // Попытка отправки тестового пакета для проверки связи
+    ControlData testData;
+    testData.throttle = 0.0;
+    testData.sendTime = millis();
+    
+    int state = radio.transmit((uint8_t*)&testData, sizeof(testData));
+    if (state == RADIOLIB_ERR_NONE) {
+      loraPacketsSent++;
+      loraConnected = true;
+      loraRssi = radio.getRSSI();
+      loraLastPacketTime = millis();
+      Serial.print("[SX1262] Тестовый пакет отправлен. RSSI: ");
+      Serial.print(loraRssi);
+      Serial.println(" dBm");
+    } else {
+      loraConnected = false;
+      Serial.print("[SX1262] Ошибка отправки тестового пакета: ");
+      Serial.println(state);
+    }
+  }
+}
+
+void receiveVescData() {
+  // Проверка наличия принятых данных
+  if (radio.available()) {
+    VescData vescData;
+    int state = radio.receive((uint8_t*)&vescData, sizeof(vescData));
+    
+    if (state == RADIOLIB_ERR_NONE) {
+      // Обновление статуса соединения
+      loraConnected = true;
+      loraRssi = radio.getRSSI();
+      loraPacketsReceived++;
+      loraLastPacketTime = millis();
+      
+      // Расчет пинга
+      vescData.receiveTime = millis();
+      if (vescData.receiveTime > vescData.totalAmpHoursUsed) { // Используем это поле для хранения времени отправки
+        pingTime = vescData.receiveTime - (unsigned long)vescData.totalAmpHoursUsed;
+        Serial.print("[SX1262] Пинг: ");
+        Serial.print(pingTime);
+        Serial.println(" мс");
+      }
+      
+      // Обновление расчетов
+      calculateRemainingTime();
+      lastVescUpdate = millis();
+      
+      Serial.print("[SX1262] Получены данные от VESC. RSSI: ");
+      Serial.print(loraRssi);
+      Serial.println(" dBm");
+    } else {
+      Serial.print("[SX1262] Ошибка приема данных: ");
+      Serial.println(state);
+    }
+  }
+}
+
+void setupWiFi() {
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(ssid, password);
+
+  Serial.print("Подключение к Wi-Fi");
+  int attempts = 0;
+  while (WiFi.status() != WL_CONNECTED && attempts < 20) {
+    delay(500);
+    Serial.print(".");
+    attempts++;
+  }
+
+  if (WiFi.status() == WL_CONNECTED) {
+    Serial.println("\nПодключено к Wi-Fi!");
+    Serial.print("IP адрес: ");
+    Serial.println(WiFi.localIP());
+  } else {
+    Serial.println("\nНе удалось подключиться к Wi-Fi!");
+  }
+}
+
+void setupOTA() {
+  ArduinoOTA.setHostname("efoil-display");
+
+  ArduinoOTA
+    .onStart([]() {
+      otaStartTime = millis();
+      otaLastProgress = 0;
+      otaLastTime = millis();
+      
+      String type;
+      if (ArduinoOTA.getCommand() == U_FLASH) {
+        type = "sketch";
+      } else {
+        type = "filesystem";
+      }
+      
+      Serial.println("Начано OTA обновление: " + type);
+      displayOTAProgress("OTA Update Start", 0);
+    })
+    .onEnd([]() {
+      Serial.println("\nOTA обновление завершено!");
+      displayOTAProgress("OTA Complete", 100);
+    })
+    .onProgress([](unsigned int progress, unsigned int total) {
+      int percent = (progress / (total / 100));
+      unsigned long currentTime = millis();
+      
+      // Вычисляем оставшееся время
+      unsigned long remainingTime = 0;
+      if (percent > 0 && percent < 100) {
+        unsigned long elapsedTime = currentTime - otaStartTime;
+        unsigned long estimatedTotalTime = (elapsedTime * 100) / percent;
+        remainingTime = (estimatedTotalTime - elapsedTime) / 1000;
+      }
+      
+      Serial.printf("Прогресс: %u%%, Осталось: %lu сек.\r", percent, remainingTime);
+      displayOTAProgressWithTime("Updating...", percent, remainingTime);
+    })
+    .onError([](ota_error_t error) {
+      Serial.printf("Ошибка[%u]: ", error);
+      if (error == OTA_AUTH_ERROR) Serial.println("Auth Failed");
+      else if (error == OTA_BEGIN_ERROR) Serial.println("Begin Failed");
+      else if (error == OTA_CONNECT_ERROR) Serial.println("Connect Failed");
+      else if (error == OTA_RECEIVE_ERROR) Serial.println("Receive Failed");
+      else if (error == OTA_END_ERROR) Serial.println("End Failed");
+      
+      displayError("OTA Error");
+      currentState = STATE_VESC;
+    });
+
+  ArduinoOTA.begin();
+}
+
+void activateOTA() {
+  Serial.println("Активация режима OTA");
+  currentState = STATE_OTA;
+
+  display.fillScreen(GxEPD_WHITE);
+  display.setTextColor(GxEPD_BLACK);
+  display.setFont(&FreeSansBold9pt7b);
+  display.setCursor(15, 20);
+  display.print("Freeware Mode");
+  display.setCursor(10, 40);
+  display.print("IP: ");
+  display.print(WiFi.localIP());
+  display.display(true);
+}
+
+void displayOTAProgress(const char* message, int percent) {
+  display.fillScreen(GxEPD_WHITE);
+  display.setTextColor(GxEPD_BLACK);
+  display.setFont(&FreeSansBold9pt7b);
+  
+  display.setCursor(5, 30);
+  display.print(message);
+  
+  display.setCursor(5, 60);
+  display.print("Progress: ");
+  display.print(percent);
+  display.print("%");
+
+  display.display(true);
+}
+
+void displayOTAProgressWithTime(const char* message, int percent, unsigned long remainingTime) {
+  display.fillScreen(GxEPD_WHITE);
+  display.setTextColor(GxEPD_BLACK);
+  display.setFont(&FreeSansBold9pt7b);
+  
+  display.setCursor(5, 30);
+  display.print(message);
+  
+  display.setCursor(5, 60);
+  display.print("Progress: ");
+  display.print(percent);
+  display.print("%");
+  
+  if (remainingTime > 0) {
+    display.setCursor(5, 90);
+    display.print("Time left: ");
+    display.print(formatRemainingTime(remainingTime));
+  }
+
+  display.display(true);
+}
+
+String formatRemainingTime(unsigned long seconds) {
+  unsigned long hours = seconds / 3600;
+  seconds %= 3600;
+  unsigned long minutes = seconds / 60;
+  seconds %= 60;
+  
+  char buffer[20];
+  if (hours > 0) {
+    snprintf(buffer, sizeof(buffer), "%lu:%02lu:%02lu", hours, minutes, seconds);
+  } else {
+    snprintf(buffer, sizeof(buffer), "%lu:%02lu", minutes, seconds);
+  }
+  return String(buffer);
+}
+
+void readESP32Battery() {
+  // Чтение значения с аналогового пина
+  int analogValue = analogRead(BATTERY_PIN);
+  
+  // Преобразование в напряжение (предполагаем, что используется делитель напряжения 2:1)
+  // ESP32 имеет АЦП 12 бит (0-4095) и опорное напряжение 3.3В
+  esp32BatteryVoltage = (analogValue / 4095.0) * 3.3 * 2;
+  
+  // Расчет процента заряда (предполагаем Li-ion батарею 3.7V)
+  // Минимальное напряжение: 3.3V, максимальное: 4.2V
+  esp32BatteryPercentage = constrain(map(esp32BatteryVoltage * 100, 330, 420, 0, 100), 0, 100);
+  
+  // Расчет оставшегося времени работы (очень приблизительно)
+  // Предполагаем потребление 100мА и емкость батареи 1000мАч
+  esp32BatteryTimeLeft = (1000 * esp32BatteryPercentage / 100) / 100;
+
+  Serial.print("Напряжение батареи ESP32: ");
+  Serial.print(esp32BatteryVoltage);
+  Serial.print("V (");
+  Serial.print(esp32BatteryPercentage);
+  Serial.println("%)");
+}
+
+void drawBatteryIcon(int x, int y, int percentage, int timeLeft) {
+  // Рисуем контур батареи
+  display.drawRect(x, y, 40, 20, GxEPD_BLACK);
+  display.fillRect(x + 40, y + 5, 5, 10, GxEPD_BLACK);
+  
+  // Рисуем уровень заряда
+  int fillWidth = map(percentage, 0, 100, 0, 36);
+  if (fillWidth > 0) {
+    display.fillRect(x + 2, y + 2, fillWidth, 16, GxEPD_BLACK);
+  }
+  
+  // Отображаем процент и оставшееся время
+  display.setFont(&FreeSansBold9pt7b);
+  display.setCursor(x + 45, y + 15);
+  display.print(percentage);
+  display.print("% (");
+  display.print(timeLeft);
+  display.print("h)");
+}
+
+void readHallSensor() {
+  // Чтение значения с датчика Холла
+  hallValue = analogRead(HALL_SENSOR_PIN);
+}
+
+void updateThrottle() {
+  // Преобразование значения датчика Холла в значение газа (0.0 - 1.0)
+  int constrainedValue = constrain(hallValue, HALL_MIN, HALL_MAX);
+  float rawThrottle = (float)(constrainedValue - HALL_MIN) / (HALL_MAX - HALL_MIN);
+  
+  // Применение мертвой зоны
+  if (rawThrottle < DEADZONE) {
+    throttle = 0.0;
+  } else {
+    throttle = (rawThrottle - DEADZONE) / (1.0 - DEADZONE);
+  }
+  
+  // Ограничение значения газа
+  throttle = constrain(throttle, 0.0, 1.0);
+  
+  // Отправка значения газа через SX1262
+  ControlData controlData;
+  controlData.throttle = throttle;
+  controlData.sendTime = millis();
+  
+  int state = radio.transmit((uint8_t*)&controlData, sizeof(controlData));
+  if (state == RADIOLIB_ERR_NONE) {
+    loraPacketsSent++;
+    Serial.print("[SX1262] Отправлено значение газа: ");
+    Serial.print(throttle);
+    Serial.print(" (Hall: ");
+    Serial.print(hallValue);
+    Serial.println(")");
+  } else {
+    Serial.print("[SX1262] Ошибка отправки значения газа: ");
+    Serial.println(state);
+  }
+  
+  // Для отладки выводим значение в Serial
+  if (abs(hallValue - lastHallValue) > 50) { // Выводим только при значительном изменении
+    Serial.print("Hall value: ");
+    Serial.print(hallValue);
+    Serial.print(" Throttle: ");
+    Serial.println(throttle);
+    lastHallValue = hallValue;
+  }
+}
+
+void showSplashScreen() {
+  display.fillScreen(GxEPD_WHITE);
+  display.setTextColor(GxEPD_BLACK);
+  display.setFont(&FreeSansBold9pt7b);
+  
+  display.setCursor(3, 25);
+  display.println("GARAGE EFOL ver 2.0");
+
+  display.setCursor(10, 45);
+  display.println("www.efoilgarage.ru");
+
+  display.setCursor(55, 65);
+  display.println("efoil.zone");
+
+  display.setCursor(10, 90);
+  display.println("1x: VESC, 2x: Calib");
+
+  display.setCursor(10, 110);
+  display.println("3x: LoRa Diag");
+
+  display.setCursor(10, 130);
+  display.println("Long: OTA");
+
+  display.setCursor(25, 150);
+  display.println("V.A. corporation");
+  
+  // Отображаем значок батареи и информацию о заряде
+  drawBatteryIcon((display.width() - 100) / 2, 170, esp32BatteryPercentage, esp32BatteryTimeLeft);
+
+  display.display(true);
+}
+
+void updateVescData() {
+  // Данные теперь получаются через SX1262 в receiveVescData()
+  // Просто обновляем отображение
+  displayVescInfo();
+}
+
+void calculateAmpHours() {
+  unsigned long currentTime = millis();
+  float timeDeltaHours = (currentTime - lastUpdateTime) / 3600000.0;
+
+  float currentAmps = 0.0; // Теперь получаем от VESC через SX1262
+  totalAmpHoursUsed += currentAmps * timeDeltaHours;
+  lastUpdateTime = currentTime;
+
+  remainingBatteryPercentage = max(0.0, 100.0 - (totalAmpHoursUsed / BATTERY_CAPACITY * 100.0));
+}
+
+void calculateRemainingTime() {
+  float currentAmps = 0.0; // Теперь получаем от VESC через SX1262
+
+  if (currentAmps > 0.1) {
+    float remainingAmpHours = BATTERY_CAPACITY - totalAmpHoursUsed;
+    remainingTimeMinutes = (remainingAmpHours / currentAmps) * 60;
+  } else {
+    remainingTimeMinutes = 0;
+  }
+}
+
+String formatSessionTime(unsigned long milliseconds) {
+  unsigned long seconds = milliseconds / 1000;
+  unsigned long hours = seconds / 3600;
+  seconds %= 3600;
+  unsigned long minutes = seconds / 60;
+  seconds %= 60;
+  
+  char buffer[10];
+  snprintf(buffer, sizeof(buffer), "%02lu:%02lu:%02lu", hours, minutes, seconds);
+  return String(buffer);
+}
+
+void displayVescInfo() {
+  // Проверка времени последнего обновления
+  if (millis() - lastVescUpdate > VESC_UPDATE_INTERVAL * 3) {
+    displayError("No VESC connection");
+    return;
+  }
+  
+  display.setPartialWindow(0, 0, display.width(), display.height());
+  display.firstPage();
+  do {
+    display.fillScreen(GxEPD_WHITE);
+    display.setTextColor(GxEPD_BLACK);
+    
+    // Верхний левый угол: спутники
+    display.setFont(&FreeSansBold9pt7b);
+    display.setCursor(5, 15);
+    display.print("S:");
+    if (satellites == 0 && millis() > 30000) {
+      display.print("ERR");
+    } else {
+      display.print(satellites);
+    }
+    
+    // Добавляем отображение статуса SX1262 в верхней части экрана
+    String loraStatus = loraConnected ? "RD:OK" : "RD:ERR";
+    display.setCursor(display.width() - 70, 15);
+    display.print(loraStatus);
+    
+    // Центр верхней части: время сеанса
+    String sessionTimeStr = formatSessionTime(millis() - sessionStartTime);
+    int16_t timeX, timeY;
+    uint16_t timeW, timeH;
+    display.getTextBounds(sessionTimeStr, 0, 0, &timeX, &timeY, &timeW, &timeH);
+    display.setCursor(display.width()/2 - timeW/2, 15);
+    display.print(sessionTimeStr);
+    
+    // Под временем сеанса: пройденное расстояние
+    String distanceStr = String(totalDistance, 2) + " km";
+    int16_t distX, distY;
+    uint16_t distW, distH;
+    display.getTextBounds(distanceStr, 0, 0, &distX, &distY, &distW, &distH);
+    display.setCursor(display.width()/2 - distW/2, 35);
+    display.print(distanceStr);
+    
+    // Центр экрана: скорость и оставшееся время
+    display.setFont(&FreeSansBold18pt7b);
+    
+    // Скорость
+    String speedStr = String(gpsSpeed, 0);
+    int16_t speedX, speedY;
+    uint16_t speedW, speedH;
+    display.getTextBounds(speedStr, 0, 0, &speedX, &speedY, &speedW, &speedH);
+    display.setCursor(display.width()/2 - speedW/2, 80);
+    display.print(speedStr);
+    
+    // Подпись скорости
+    display.setFont(&FreeSansBold9pt7b);
+    String speedLabel = "km/h";
+    int16_t speedLabelX, speedLabelY;
+    uint16_t speedLabelW, speedLabelH;
+    display.getTextBounds(speedLabel, 0, 0, &speedLabelX, &speedLabelY, &speedLabelW, &speedLabelH);
+    display.setCursor(display.width()/2 - speedLabelW/2, 105);
+    display.print(speedLabel);
+    
+    // Оставшееся время
+    display.setFont(&FreeSansBold18pt7b);
+    String timeStr;
+    if (remainingTimeMinutes > 0) {
+      int hours = remainingTimeMinutes / 60;
+      int minutes = remainingTimeMinutes % 60;
+      if (hours > 0) {
+        timeStr = String(hours) + "h";
+      } else {
+        timeStr = String(minutes) + "m";
+      }
+    } else {
+      timeStr = "N/A";
+    }
+    
+    int16_t timeX2, timeY2;
+    uint16_t timeW2, timeH2;
+    display.getTextBounds(timeStr, 0, 0, &timeX2, &timeY2, &timeW2, &timeH2);
+    display.setCursor(display.width()/2 - timeW2/2, 135);
+    display.print(timeStr);
+    
+    // Подпись времени
+    display.setFont(&FreeSansBold9pt7b);
+    String timeLabel = "left";
+    int16_t timeLabelX, timeLabelY;
+    uint16_t timeLabelW, timeLabelH;
+    display.getTextBounds(timeLabel, 0, 0, &timeLabelX, &timeLabelY, &timeLabelW, &timeLabelH);
+    display.setCursor(display.width()/2 - timeLabelW/2, 160);
+    display.print(timeLabel);
+    
+    // Нижний левый угол: ток
+    String currentStr = "0.0A"; // Теперь получаем от VESC через SX1262
+    display.setCursor(5, display.height() - 5);
+    display.print(currentStr);
+    
+    // Нижний правый угол: оставшиеся ампер-часы
+    String remainingAhStr = String(BATTERY_CAPACITY - totalAmpHoursUsed, 1) + "/" + String(BATTERY_CAPACITY, 0) + "Ah";
+    int16_t remainingAhX, remainingAhY;
+    uint16_t remainingAhW, remainingAhH;
+    display.getTextBounds(remainingAhStr, 0, 0, &remainingAhX, &remainingAhY, &remainingAhW, &remainingAhH);
+    display.setCursor(display.width() - remainingAhW - 5, display.height() - 5);
+    display.print(remainingAhStr);
+    
+    // Отображение пинга в нижней части экрана
+    display.setCursor(display.width()/2 - 30, display.height() - 5);
+    display.print("Ping: ");
+    if (pingTime > 0) {
+      display.print(pingTime);
+      display.print("ms");
+    } else {
+      display.print("N/A");
+    }
+
+  } while (display.nextPage());
+}
+
+void displayError(const char* errorMessage) {
+  display.fillScreen(GxEPD_WHITE);
+  display.setTextColor(GxEPD_BLACK);
+  display.setFont(&FreeSansBold9pt7b);
+  
+  display.setCursor(20, 60);
+  display.print("ERROR:");
+
+  display.setCursor(20, 85);
+  display.print(errorMessage);
+
+  display.setCursor(20, 110);
+  display.print("Check VESC connection");
+
+  display.display(true);
+}
+
+void displayLoraDiagnostics() {
+  static unsigned long lastUpdate = 0;
+  
+  // Обновляем дисплей не чаще чем раз в 500 мс
+  if (millis() - lastUpdate < 500) return;
+  lastUpdate = millis();
+  
+  display.setPartialWindow(0, 0, display.width(), display.height());
+  display.firstPage();
+  do {
+    display.fillScreen(GxEPD_WHITE);
+    display.setTextColor(GxEPD_BLACK);
+    
+    // Заголовок
+    display.setFont(&FreeSansBold9pt7b);
+    display.setCursor(5, 20);
+    display.print("SX1262 Diagnostics");
+    
+    // Статус соединения
+    display.setCursor(5, 45);
+    display.print("Status: ");
+    display.print(loraConnected ? "Connected" : "Disconnected");
+    
+    // Уровень сигнала
+    display.setCursor(5, 65);
+    display.print("RSSI: ");
+    display.print(loraRssi);
+    display.print(" dBm");
+    
+    // Отправленные пакеты
+    display.setCursor(5, 85);
+    display.print("Sent: ");
+    display.print(loraPacketsSent);
+    
+    // Полученные пакеты
+    display.setCursor(5, 105);
+    display.print("Received: ");
+    display.print(loraPacketsReceived);
+    
+    // Время последнего пакета
+    display.setCursor(5, 125);
+    display.print("Last pkt: ");
+    if (loraLastPacketTime > 0) {
+      unsigned long secondsAgo = (millis() - loraLastPacketTime) / 1000;
+      display.print(secondsAgo);
+      display.print("s ago");
+    } else {
+      display.print("Never");
+    }
+    
+    // Пинг
+    display.setCursor(5, 145);
+    display.print("Ping: ");
+    if (pingTime > 0) {
+      display.print(pingTime);
+      display.print(" ms");
+    } else {
+      display.print("N/A");
+    }
+    
+    // Параметры модуляции
+    display.setCursor(5, 165);
+    display.print("Freq: ");
+    display.print(frequency);
+    display.print(" MHz");
+    
+    display.setCursor(5, 185);
+    display.print("BitRate: ");
+    display.print(bitRate);
+    display.print(" kbps");
+    
+    display.setCursor(5, 205);
+    display.print("SF: ");
+    display.print(spreadingFactor);
+    
+    display.setCursor(5, 225);
+    display.print("BW: ");
+    display.print(bandwidth);
+    display.print(" kHz");
+    
+    display.setCursor(5, 245);
+    display.print("CR: 0x");
+    display.print(codingRate, HEX);
+    
+    display.setCursor(5, 265);
+    display.print("Power: ");
+    display.print(outputPower);
+    display.print(" dBm");
+    
+    display.setCursor(5, 285);
+    display.print("Preamble: ");
+    display.print(preambleLength);
+    
+    // Инструкция
+    display.setCursor(5, 310);
+    display.print("1x: Splash, 2x: VESC");
+    display.setCursor(5, 330);
+    display.print("3x: Calib, Long: OTA");
+
+  } while (display.nextPage());
+}
+
+void displayHallCalibration() {
+  static unsigned long lastUpdate = 0;
+  
+  // Обновляем дисплей не чаще чем раз в 500 мс
+  if (millis() - lastUpdate < 500) return;
+  lastUpdate = millis();
+  
+  display.setPartialWindow(0, 0, display.width(), display.height());
+  display.firstPage();
+  do {
+    display.fillScreen(GxEPD_WHITE);
+    display.setTextColor(GxEPD_BLACK);
+    
+    // Заголовок
+    display.setFont(&FreeSansBold9pt7b);
+    display.setCursor(5, 20);
+    display.print("Hall Sensor Calibration");
+    
+    if (calibrationStep == HALL_CALIBRATION_MIN) {
+      display.setCursor(5, 45);
+      display.print("Release throttle fully");
+      display.setCursor(5, 65);
+      display.print("Press BOOT to capture min");
+      
+      // Отображаем текущее значение
+      display.setCursor(5, 85);
+      display.print("Current: ");
+      display.print(hallValue);
+      
+    } else if (calibrationStep == HALL_CALIBRATION_MAX) {
+      display.setCursor(5, 45);
+      display.print("Press throttle fully");
+      display.setCursor(5, 65);
+      display.print("Press BOOT to capture max");
+      
+      // Отображаем текущее значение
+      display.setCursor(5, 85);
+      display.print("Current: ");
+      display.print(hallValue);
+    }
+    
+    // Отображаем текущие калибровочные значения
+    display.setCursor(5, 105);
+    display.print("Min: ");
+    display.print(calibratedHallMin);
+    display.print(" Max: ");
+    display.print(calibratedHallMax);
+
+    // Инструкция
+    display.setCursor(5, 140);
+    display.print("Short: Capture");
+    display.setCursor(5, 160);
+    display.print("Long: Save & Exit");
+
+  } while (display.nextPage());
+}
+
+void handleHallCalibration() {
+  // Чтение состояния кнопки
+  bool newButtonState = digitalRead(BOOT_BUTTON);
+  static bool lastButtonStateCalib = HIGH;
+  static unsigned long buttonPressStartTimeCalib = 0;
+
+  // Обнаружение нажатия кнопки
+  if (newButtonState == LOW && lastButtonStateCalib == HIGH) {
+    buttonPressStartTimeCalib = millis();
+  }
+
+  // Обнаружение отпускания кнопки
+  if (newButtonState == HIGH && lastButtonStateCalib == LOW) {
+    unsigned long pressDuration = millis() - buttonPressStartTimeCalib;
+    
+    if (pressDuration < 3000) { // 3 секунды для длинного нажатия
+      // Короткое нажатие - захват текущего значения
+      if (calibrationStep == HALL_CALIBRATION_MIN) {
+        calibratedHallMin = hallValue;
+        calibrationStep = HALL_CALIBRATION_MAX;
+        Serial.print("Captured MIN value: ");
+        Serial.println(calibratedHallMin);
+      } else if (calibrationStep == HALL_CALIBRATION_MAX) {
+        calibratedHallMax = hallValue;
+        calibrationStep = HALL_CALIBRATION_MIN; // Сброс для возможной повторной калибровки
+        Serial.print("Captured MAX value: ");
+        Serial.println(calibratedHallMax);
+      }
+    } else {
+      // Длительное нажатие - сохранение калибровки
+      saveCalibrationToEEPROM();
+      currentState = STATE_SPLASH;
+      isCalibrating = false;
+      Serial.println("Calibration saved and exited");
+    }
+  }
+
+  lastButtonStateCalib = newButtonState;
+}
+
+void saveCalibrationToEEPROM() {
+  preferences.begin("hall-calib", false);
+  preferences.putInt("min", calibratedHallMin);
+  preferences.putInt("max", calibratedHallMax);
+  preferences.end();
+  
+  // Обновляем текущие значения
+  HALL_MIN = calibratedHallMin;
+  HALL_MAX = calibratedHallMax;
+  
+  Serial.println("Calibration values saved to EEPROM");
+  Serial.print("MIN: ");
+  Serial.print(calibratedHallMin);
+  Serial.print(" MAX: ");
+  Serial.println(calibratedHallMax);
+}
+
+void loadCalibrationFromEEPROM() {
+  preferences.begin("hall-calib", true);
+  calibratedHallMin = preferences.getInt("min", 1000);
+  calibratedHallMax = preferences.getInt("max", 3000);
+  preferences.end();
+  
+  // Обновляем текущие значения
+  HALL_MIN = calibratedHallMin;
+  HALL_MAX = calibratedHallMax;
+  
+  Serial.println("Calibration values loaded from EEPROM");
+  Serial.print("MIN: ");
+  Serial.print(calibratedHallMin);
+  Serial.print(" MAX: ");
+  Serial.println(calibratedHallMax);
+}
